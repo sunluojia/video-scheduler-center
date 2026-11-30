@@ -1,6 +1,6 @@
 # TikTok 爬取方案
 
-2026-11-19 定稿，同日按复核实验修订。依据是两份实测：[身份池最终方案](../../video-insight-pipeline/docs/identity-pool-final-2026-11-19.md)、[反爬实测](../../video-insight-pipeline/docs/antibot-tiktok-2026-11-19.md)。代码从已经跑通的 [`antibot/`](../../video-insight-pipeline/antibot/README.md) 改起。
+2026-11-19 定稿，同日按复核实验修订。依据是两份实测：[身份池最终方案](../../../video-insight-pipeline/docs/identity-pool-final-2026-11-19.md)、[反爬实测](../../../video-insight-pipeline/docs/antibot-tiktok-2026-11-19.md)。代码从已经跑通的 [`antibot/`](../../../video-insight-pipeline/antibot/README.md) 改起。
 
 **每台爬取设备自己养一小批“身份”。一个身份就是一个真 Chrome 的浏览器资料目录，用它预热出 Cookie 和 `tt_chain_token`。身份不绑线路：每次做事都向调度中心要一条采集线路，线路好坏由调度中心按爬取程序报告的结果判断。获取作品时，用身份的浏览器打开达人主页；下载时，先用某个身份读作品页拿到媒体地址，再带这个身份的 token 经下载线路下载。身份不够时程序自己补，快过期时自己刷新，坏了自己换，启动后基本不用管。**
 
@@ -237,7 +237,7 @@ download_video（一次尝试）
 | 取地址和下载用同一条线路、同一会话 | 取地址用任一采集线路，下载走下载线路，带同一身份的 token | 下载只认 token，不认 IP |
 | 获取作品共用 5 分钟预算 | 最多尝试 3 次，等线路、等身份不算 | 和下载一致，环境恢复后自己接着跑 |
 
-和[身份池最终方案](../../video-insight-pipeline/docs/identity-pool-final-2026-11-19.md)相比，做了这些简化和修正：
+和[身份池最终方案](../../../video-insight-pipeline/docs/identity-pool-final-2026-11-19.md)相比，做了这些简化和修正：
 
 | 身份池方案 | 本方案 | 原因 |
 | --- | --- | --- |
@@ -261,7 +261,7 @@ download_video（一次尝试）
 | 自动换 VPN、跨渠道补采、多层自检、连续十人失败自动停批 | 按单个达人或单条视频回传原始原因，暂停和补跑由调度中心控制 |
 | AI 积压时拦住主页采集，上传前跑 FFmpeg 全片解码、强制要求有音轨 | 爬取程序只检查文件传输完整；有没有视频轨由分析服务判断，没有音轨按正常输入处理 |
 
-[旧版阻塞证据](../../video-insight-pipeline/docs/legacy-crawler-current-state.md) · [分析服务媒体探测](../../video-analysis-service/src/video_analysis/integrations/media/ffmpeg.py)
+[旧版阻塞证据](../../../video-insight-pipeline/docs/legacy-crawler-current-state.md) · [分析服务媒体探测](../../video-analysis-service/src/video_analysis/integrations/media/ffmpeg.py)
 
 ## 10. 还要实测的
 

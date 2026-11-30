@@ -9,7 +9,7 @@
 1. 采集执行器按设备启动并复用 Camoufox 的 Firefox 进程。每次尝试先申请 `crawler.crawl_creator`（获取信息）线路，再新建独立的 Playwright 浏览器上下文。启动上下文时绑定所分配的线路，整次尝试沿用。完成、失败或取消时关闭上下文并归还租约。[Playwright 上下文代理](https://playwright.dev/python/docs/api/class-browser#browser-new-context-option-proxy)
 2. 打开公开达人主页前开始监听页面响应。用主页资料和页面数据核对目标账号，取得主页链接、昵称和平台用户 ID。昵称、用户 ID 可缺省，前提是账号身份已确认。
 3. 读取页面实际加载的作品列表，核对响应状态、业务状态、列表和分页字段。继续页由页面正常滚动加载，一次只推进一页。保留页面脚本和列表请求，省去视频媒体流。到达末页或满足选片终止条件时结算。[Playwright 请求事件](https://playwright.dev/python/docs/api/class-request)
-4. 采集执行器独立锁定 Camoufox 浏览器、Python 包和 Playwright 的验收版本。Camoufox 上游 Python 包当前声明 Playwright `<1.63`，旧项目锁的是 `1.64.0`。[Camoufox 依赖声明](https://github.com/daijro/camoufox/blob/main/python/pyproject.toml) · [旧项目依赖](../../video-insight-pipeline/pyproject.toml)
+4. 采集执行器独立锁定 Camoufox 浏览器、Python 包和 Playwright 的验收版本。Camoufox 上游 Python 包当前声明 Playwright `<1.63`，旧项目锁的是 `1.64.0`。[Camoufox 依赖声明](https://github.com/daijro/camoufox/blob/main/python/pyproject.toml) · [旧项目依赖](../../../video-insight-pipeline/pyproject.toml)
 
 浏览器试跑初值为每台设备 **2 个并行上下文、单次 60 秒、最多 10 个有效列表页**。没有可用线路时按调度中心给出的时间重新排队，等待期间释放执行名额。代理连接或认证失败按实际原因归还租约。偶发超时、断连或 `5xx` 可退避后重试一次。
 
@@ -26,7 +26,7 @@
 
 - 接收 `202` 后，按本地 `task_id + run` 和请求步骤持久化 DTK 任务 ID，再轮询 `GET /api/v1/tasks/{task_id}`。轮询返回 `done` 时读 `data.data`，返回 `failed` 时读 `data.error`，即使查询任务本身返回 HTTP 200。重启后接续原任务。已受理或提交结果未知时，保留当前步骤状态，避免重复提交。取消后停止等待，迟到结果不进入派单。[DTK API 异步说明](https://github.com/Evil0ctal/Douyin_TikTok_Download_API/blob/v5.1.11/documents/zh/11-api.md#异步模型)
 - API 试跑先按 **20 秒、最多 10 个有效列表页**计，从资料请求开始，包含 DTK 排队、轮询和分页。v5.1.11 的常规作品模型未提供可用于判定作品置顶的字段，试跑以核实 `has_more=false` 的末页为完成条件。带 `guest_fallback` 等不完整信号的列表，以及取数时间早于 `cutoff` 的缓存页，都不足以确认最新作品。后续若能用实测证据确认顺序和置顶规则，再验证能否提前停止。[作品模型](https://github.com/Evil0ctal/Douyin_TikTok_Download_API/blob/v5.1.11/src/dtk/models/content.py#L143)
-- 旧项目 2026-11-04 对 v5.1.10 的实测中，两位达人资料各约 **4.04 秒**。一位拿到 22 条的列表响应，耗时 **2.04 秒**。另一位的资料成功，但列表连续返回 `NOT_FOUND`。本轮确认了 v5.1.11 的接口，部署线路上的成功率与端到端耗时待对测。[旧版实测记录](../../video-insight-pipeline/docs/dtk-5110-real-test-2026-11-04.md#现有匿名游客对照)
+- 旧项目 2026-11-04 对 v5.1.10 的实测中，两位达人资料各约 **4.04 秒**。一位拿到 22 条的列表响应，耗时 **2.04 秒**。另一位的资料成功，但列表连续返回 `NOT_FOUND`。本轮确认了 v5.1.11 的接口，部署线路上的成功率与端到端耗时待对测。[旧版实测记录](../../../video-insight-pipeline/docs/dtk-5110-real-test-2026-11-04.md#现有匿名游客对照)
 
 ## 3. 统一选片和失败判定
 
