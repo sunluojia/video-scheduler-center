@@ -1,15 +1,18 @@
 """业务推进：从开始批次到达人得出结论的各条路径。"""
 
 import asyncio
+from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 from alembic import command
 from alembic.config import Config
+from httpx import AsyncClient
 from openpyxl import load_workbook
 
+from scheduler_center.core.database.engine import Database
 from scheduler_center.modules.analysis.messages import JobState
 from scheduler_center.modules.analysis.models import AnalysisJob, JobStatus
 from scheduler_center.modules.batch.models import (
@@ -44,7 +47,9 @@ from tests.factories import (
 )
 
 
-async def test_start_publishes_a_crawl_task_for_each_recognizable_creator(database):
+async def test_start_publishes_a_crawl_task_for_each_recognizable_creator(
+    database: Database,
+) -> None:
     batch = await new_batch(
         database, "alice", "@Bob", "https://www.tiktok.com/@carol?lang=en", "不是账号!"
     )
@@ -56,7 +61,7 @@ async def test_start_publishes_a_crawl_task_for_each_recognizable_creator(databa
     assert statuses == [CreatorStatus.CRAWLING] * 3 + [CreatorStatus.INVALID]
 
 
-async def test_creator_goes_from_crawl_to_summary(database, service):
+async def test_creator_goes_from_crawl_to_summary(database: Database, service: AsyncClient) -> None:
     batch = await new_batch(database, "alice")
     async with database.transaction() as session:
         await Flow(session).set_ai_batch_mode(batch.id, True)
@@ -89,9 +94,17 @@ async def test_creator_goes_from_crawl_to_summary(database, service):
         )
 
     [summary] = await messages(database, "summarize_creator")
-    assert summary["ai_batch_mode"] is True
-    assert [item["job_id"] for item in summary["videos"]] == [a["job_id"] for a in analyses]
-    assert summary["videos"][1]["recognition"]["tags"] == ["穿搭", "美妆"]
+    assert summary == {
+        "job_id": summary["job_id"],
+        "run": 1,
+        "ai_batch_mode": True,
+        "batch_id": str(batch.id),
+        "creator_id": str(alice.id),
+        "videos": [
+            {"job_id": analyses[0]["job_id"], "run": 1, "tags": ["美妆"]},
+            {"job_id": analyses[1]["job_id"], "run": 1, "tags": ["穿搭", "美妆"]},
+        ],
+    }
     assert (await load(database, Creator, alice.id)).status == CreatorStatus.SUMMARIZING
 
     await analysis_says(
@@ -115,7 +128,72 @@ async def test_creator_goes_from_crawl_to_summary(database, service):
     assert (await load(database, Batch, batch.id)).status == BatchStatus.COMPLETED
 
 
-async def test_crawl_conclusions(database, client):
+@pytest.mark.parametrize("status", [JobStatus.FAILED, JobStatus.NEEDS_REVIEW])
+async def test_summary_failure_finishes_batch_preserves_export_and_allows_manual_rerun(
+    database: Database, service: AsyncClient, client: AsyncClient, status: JobStatus
+) -> None:
+    batch = await new_batch(database, "alice")
+    [alice] = await creators(database, batch)
+    await crawl(database, alice, video(1))
+    [download] = await messages(database, "download_video")
+    (await upload(service, download["task_id"])).raise_for_status()
+    [analysis] = await messages(database, "analyze_video")
+    await analysis_says(
+        database,
+        job_event(analysis["job_id"], "completed", result=recognized("动物出镜", "#ASMR")),
+    )
+    [summary] = await messages(database, "summarize_creator")
+    assert (await load(database, Creator, alice.id)).status == CreatorStatus.SUMMARIZING
+
+    error = "noise_topic_id 8 is outside the candidate range [0, 2)"
+    summary_id = summary["job_id"]
+    attribution = {"attempt_id": str(uuid4()), "retry_generation": 0}
+    await analysis_says(
+        database,
+        {
+            **stage_started(summary_id, "summarize"),
+            **attribution,
+            "status": status.value,
+            "attempt": 2 if status == JobStatus.FAILED else 1,
+            "error": error,
+        },
+    )
+    await analysis_says(
+        database,
+        job_event(summary_id, status, kind="summary", seconds=2, error=error, **attribution),
+    )
+    note = f"汇总失败：{error}"
+    alice = await load(database, Creator, alice.id)
+    assert (alice.status, alice.note) == (CreatorStatus.FAILED, note)
+    async with database.transaction() as session:
+        await Flow(session).complete_if_done(batch.id)
+    assert (await load(database, Batch, batch.id)).status == BatchStatus.COMPLETED
+
+    response = (await client.get(f"/api/batches/{batch.id}/export")).raise_for_status()
+    book = load_workbook(BytesIO(response.content))
+    success = book["成功达人"]
+    assert success["B3"].value == "alice"
+    assert success["D3"].value == (await works(database, alice))[0].url
+    assert success["E3"].value == success["N3"].value == "动物出镜、#ASMR"
+    assert success["O3"].value == note
+    assert book["失败达人"]["B2"].value is None
+    assert book["待重跑达人"]["B2"].value is None
+
+    response = (await client.post(f"/api/creators/{alice.id}/resummarize")).raise_for_status()
+    assert (response.json()["status"], response.json()["note"]) == ("summarizing", None)
+    _, repeated = await messages(database, "summarize_creator")
+    assert repeated == {**summary, "run": 2}
+    assert (await load(database, Batch, batch.id)).status == BatchStatus.RUNNING
+
+    await analysis_says(
+        database,
+        job_event(summary_id, "completed", kind="summary", run=2, result={"tags": ["动物出镜"]}),
+    )
+    alice = await load(database, Creator, alice.id)
+    assert (alice.status, alice.tags, alice.note) == (CreatorStatus.COMPLETED, ["动物出镜"], None)
+
+
+async def test_crawl_conclusions(database: Database, client: AsyncClient) -> None:
     batch = await new_batch(database, "private", "missing", "broken", "empty", "photos", "locked")
     private, missing, broken, empty, photos, locked = await creators(database, batch)
 
@@ -151,11 +229,15 @@ async def test_crawl_conclusions(database, client):
 
     path = f"/api/batches/{batch.id}"
     detail = (await client.get(path)).raise_for_status().json()
-    assert detail["creators"] == detail["creator_progress"] == {
-        "failed": 2,
-        "recrawl": 2,
-        "completed": 2,
-    }
+    assert (
+        detail["creators"]
+        == detail["creator_progress"]
+        == {
+            "failed": 2,
+            "recrawl": 2,
+            "completed": 2,
+        }
+    )
     results = (await client.get(f"{path}/creators", params={"progress": "recrawl"})).json()
     assert [(item["handle"], item["note"]) for item in results["items"]] == [
         ("broken", "爬取失败：登录失效"),
@@ -168,7 +250,9 @@ async def test_crawl_conclusions(database, client):
     assert book["待重跑达人"]["D3"].value == "需要登录"
 
 
-async def test_migration_keeps_existing_login_required_creators_in_recrawl(database, database_url):
+async def test_migration_keeps_existing_login_required_creators_in_recrawl(
+    database: Database, database_url: str
+) -> None:
     batch = await new_batch(database, "locked", "private")
     locked, private = await creators(database, batch)
     await crawler_says(
@@ -199,7 +283,7 @@ async def test_migration_keeps_existing_login_required_creators_in_recrawl(datab
     assert (unchanged.status, unchanged.note) == (CreatorStatus.FAILED, "私密账号")
 
 
-async def test_duplicate_and_stale_events_change_nothing(database):
+async def test_duplicate_and_stale_events_change_nothing(database: Database) -> None:
     batch = await new_batch(database, "alice")
     [alice] = await creators(database, batch)
     task_id = await crawl_task(database, alice)
@@ -217,7 +301,9 @@ async def test_duplicate_and_stale_events_change_nothing(database):
     assert len(recorded) == 2  # 重复的不再保存，其他轮次的记入历史
 
 
-async def test_out_of_order_job_events_never_move_backwards(database, service):
+async def test_out_of_order_job_events_never_move_backwards(
+    database: Database, service: AsyncClient
+) -> None:
     job_id = await _analyzing(database, service)
 
     await analysis_says(database, job_event(job_id, "completed", seconds=5, result=recognized("a")))
@@ -226,10 +312,11 @@ async def test_out_of_order_job_events_never_move_backwards(database, service):
     await analysis_says(database, stage_started(job_id, "recognize"))
 
     job = await load(database, AnalysisJob, UUID(job_id))
+    assert job.result is not None
     assert (job.status, job.result["recognition"]["tags"]) == (JobStatus.COMPLETED, ["a"])
 
 
-async def test_failed_download_then_recrawl_starts_over(database):
+async def test_failed_download_then_recrawl_starts_over(database: Database) -> None:
     batch = await new_batch(database, "alice")
     [alice] = await creators(database, batch)
     await crawl(database, alice, video(1))
@@ -251,7 +338,7 @@ async def test_failed_download_then_recrawl_starts_over(database):
     assert (work.platform_id, work.status) == ("8001", WorkStatus.DOWNLOADING)
 
 
-async def test_needs_review_waits_for_abandon(database, service):
+async def test_needs_review_waits_for_abandon(database: Database, service: AsyncClient) -> None:
     job_id = await _analyzing(database, service, videos=2)
     other = (await messages(database, "analyze_video"))[1]["job_id"]
     await analysis_says(database, job_event(other, "completed", result=recognized("a")))
@@ -261,6 +348,7 @@ async def test_needs_review_waits_for_abandon(database, service):
     job = await load(database, AnalysisJob, UUID(job_id))
     assert (await load(database, Creator, job.creator_id)).status == CreatorStatus.ANALYZING
     assert await messages(database, "summarize_creator") == []
+    assert job.work_id is not None
 
     async with database.transaction() as session:
         await Flow(session).abandon(job.work_id)
@@ -270,7 +358,9 @@ async def test_needs_review_waits_for_abandon(database, service):
     assert [item["job_id"] for item in summary["videos"]] == [other]
 
 
-async def test_all_videos_failing_needs_recrawl_without_summary(database, service):
+async def test_all_videos_failing_needs_recrawl_without_summary(
+    database: Database, service: AsyncClient
+) -> None:
     job_id = await _analyzing(database, service)
 
     await analysis_says(database, job_event(job_id, "failed", error="模型拒绝"))
@@ -321,8 +411,13 @@ async def test_all_videos_failing_needs_recrawl_without_summary(database, servic
     ],
 )
 async def test_restricted_videos_settle_and_export(
-    database, client, service, items, expected_status, expected_note
-):
+    database: Database,
+    client: AsyncClient,
+    service: AsyncClient,
+    items: tuple[str, ...],
+    expected_status: CreatorStatus,
+    expected_note: str | None,
+) -> None:
     batch = await new_batch(database, "alice")
     [alice] = await creators(database, batch)
     roster = [
@@ -396,7 +491,7 @@ async def test_restricted_videos_settle_and_export(
             assert success["P3"].value == roster[0]["work_id"]
 
 
-async def test_retry_reopens_the_job_and_creator(database, service):
+async def test_retry_reopens_the_job_and_creator(database: Database, service: AsyncClient) -> None:
     job_id = await _analyzing(database, service)
     await analysis_says(database, job_event(job_id, "failed", error="模型拒绝"))
     job = await load(database, AnalysisJob, UUID(job_id))
@@ -408,7 +503,9 @@ async def test_retry_reopens_the_job_and_creator(database, service):
     assert (await load(database, Creator, job.creator_id)).status == CreatorStatus.ANALYZING
 
 
-async def test_late_retry_receipt_keeps_the_newer_failure(database, service):
+async def test_late_retry_receipt_keeps_the_newer_failure(
+    database: Database, service: AsyncClient
+) -> None:
     job_id = await _analyzing(database, service)
     await analysis_says(database, job_event(job_id, "failed", error="模型拒绝"))
     # 补跑之后又失败，事件先于补跑接口的回执到达
@@ -423,10 +520,13 @@ async def test_late_retry_receipt_keeps_the_newer_failure(database, service):
     assert (work.status, work.error) == (WorkStatus.FAILED, "分析失败：补跑也失败")
 
 
-async def test_late_event_does_not_undo_a_failed_redownload(database, service):
+async def test_late_event_does_not_undo_a_failed_redownload(
+    database: Database, service: AsyncClient
+) -> None:
     job_id = await _analyzing(database, service)
     await analysis_says(database, job_event(job_id, "completed", seconds=5, result=recognized("a")))
     job = await load(database, AnalysisJob, UUID(job_id))
+    assert job.work_id is not None
     async with database.transaction() as session:
         await Flow(session, legacy_crawler_dispatch=True).redownload(job.work_id)
     download = (await messages(database, "download_video"))[-1]
@@ -442,10 +542,13 @@ async def test_late_event_does_not_undo_a_failed_redownload(database, service):
     assert creator.status == CreatorStatus.RECRAWL
 
 
-async def test_reanalysis_runs_again_without_reuse(database, service):
+async def test_reanalysis_runs_again_without_reuse(
+    database: Database, service: AsyncClient
+) -> None:
     job_id = await _analyzing(database, service)
     await analysis_says(database, job_event(job_id, "failed", error="模型拒绝"))
     job = await load(database, AnalysisJob, UUID(job_id))
+    assert job.work_id is not None
 
     async with database.transaction() as session:
         await Flow(session).reanalyze(job.work_id)  # 原视频还在，直接重新分析
@@ -465,7 +568,7 @@ async def test_reanalysis_runs_again_without_reuse(database, service):
     assert (latest["run"], latest["allow_reuse"], latest["material"]["size"]) == (3, False, 3)
 
 
-async def test_cancel_stops_the_batch(database, service):
+async def test_cancel_stops_the_batch(database: Database, service: AsyncClient) -> None:
     batch = await new_batch(database, "alice")
     [alice] = await creators(database, batch)
     await crawl(database, alice, video(1))
@@ -482,7 +585,7 @@ async def test_cancel_stops_the_batch(database, service):
     assert (await works(database, alice))[0].status == WorkStatus.DOWNLOADING
 
 
-async def test_cancel_does_not_deadlock_with_an_event_in_progress(database):
+async def test_cancel_does_not_deadlock_with_an_event_in_progress(database: Database) -> None:
     """事件锁住达人、写入引用批次的历史后，取消锁住批次、等这位达人；事件提交时检查外键不能被批次锁挡住。"""
     batch = await new_batch(database, "alice")
     [alice] = await creators(database, batch)
@@ -507,7 +610,7 @@ async def test_cancel_does_not_deadlock_with_an_event_in_progress(database):
     assert task.status == CrawlerTaskStatus.CANCELLED
 
 
-def stage_started(job_id: str, stage: str) -> dict:
+def stage_started(job_id: str, stage: str) -> dict[str, object]:
     return {
         "type": "stage",
         "job_id": job_id,
@@ -518,20 +621,25 @@ def stage_started(job_id: str, stage: str) -> dict:
     }
 
 
-async def _retried(database, job: AnalysisJob, seconds: float) -> None:
+async def _retried(database: Database, job: AnalysisJob, seconds: float) -> None:
     """分析服务补跑接口的回执：按分析服务的时间，seconds 秒时重新开始。"""
     state = JobState(
-        job_id=job.id, run=job.run, status=JobStatus.PROCESSING, occurred_at=at(seconds)
+        job_id=job.id,
+        run=job.run,
+        status=JobStatus.PROCESSING,
+        occurred_at=datetime.fromisoformat(at(seconds)),
     )
     async with database.transaction() as session:
         await Flow(session).retried(job.batch_id, [state])
 
 
-async def _analyzing(database, service, videos: int = 1) -> str:
+async def _analyzing(database: Database, service: AsyncClient, videos: int = 1) -> str:
     """一位达人的视频都已上传、提交分析；返回第一条的分析任务 ID。"""
     batch = await new_batch(database, "alice")
     [alice] = await creators(database, batch)
     await crawl(database, alice, *(video(n) for n in range(1, videos + 1)))
     for n, item in enumerate(await messages(database, "download_video")):
         assert (await upload(service, item["task_id"], text=f"video-{n}")).status_code == 204
-    return (await messages(database, "analyze_video"))[0]["job_id"]
+    job_id = (await messages(database, "analyze_video"))[0]["job_id"]
+    assert isinstance(job_id, str)
+    return job_id

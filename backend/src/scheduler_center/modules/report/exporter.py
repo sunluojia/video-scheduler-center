@@ -4,7 +4,6 @@
 """
 
 import math
-import re
 import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -15,7 +14,7 @@ from openpyxl import Workbook
 from openpyxl.cell.rich_text import CellRichText, TextBlock
 from openpyxl.cell.text import InlineFont
 from openpyxl.drawing.image import Image
-from openpyxl.styles import Alignment, Border, Font, NamedStyle, PatternFill, Side
+from openpyxl.styles import Alignment, Border, Color, Font, NamedStyle, PatternFill, Side
 from openpyxl.worksheet.worksheet import Worksheet
 
 from scheduler_center.core.common.clock import BEIJING
@@ -29,36 +28,6 @@ from scheduler_center.modules.batch.models import (
 from scheduler_center.modules.batch.service import LOGIN_REQUIRED_NOTE, restricted_video_outcome
 
 SUCCESS, FAILED, RETRY = "成功达人", "失败达人", "待重跑达人"
-TOPIC_MARKS = ("#", "＃")
-TAG_ALIASES = {
-    "肢体出镜": "仅肢体出镜",
-    "女性呈现": "女性",
-    "男性呈现": "男性",
-    "中性呈现": "中性",
-}
-OMITTED_TAG_PREFIXES = ("视频时长", "无明显", "不确定", "没有", "未见", "采样未见", "无法", "未知")
-OMITTED_TAGS = {
-    "不适用",
-    "无",
-    "无宠物",
-    "无小孩",
-    "无妆容",
-    "无化妆",
-    "无美甲",
-    "无滤镜",
-    "其它",
-    "其它室内",
-    "其它室外",
-    "其它户外",
-    "其他",
-    "其他室内",
-    "其他室外",
-    "其他户外",
-}
-ON_CAMERA_TAGS = {"仅肢体出镜", "无人出镜", "人脸出镜"}
-ON_CAMERA_COUNT = re.compile(r"(?:\d+|[一二两三四五六七八九十百千万]+|多)人出镜")
-IDENTITY_TAG_SUFFIXES = ("裔", "族", "族群", "国人", "国籍", "公民", "人士")
-IDENTITY_TAGS = {"白人", "黑人", "华人", "原住民", "印度人", "移民", "留学生"}
 PENDING_REASONS = {
     CreatorStatus.PENDING: "批次尚未开始",
     CreatorStatus.CRAWLING: "尚未爬取完成",
@@ -68,7 +37,7 @@ PENDING_REASONS = {
 QR_PIXELS = 120
 QR_ROW_HEIGHT = 96  # 磅，略高于图片
 FONT = "微软雅黑"
-RED_TAG = InlineFont(rFont=FONT, sz=10, color="FFFF0000")
+RED_TAG = InlineFont(rFont=FONT, sz=10, color=Color(rgb="FFFF0000"))
 BORDER = Border(*(Side(style="thin", color="AAB8C5"),) * 4)
 HEADER_FILL = PatternFill("solid", fgColor="243B53")
 
@@ -96,12 +65,12 @@ def sheet_of(result: CreatorResult) -> str:
     status, note = result.settlement()
     if note == LOGIN_REQUIRED_NOTE:
         return RETRY
-    if status == CreatorStatus.FAILED:
-        return FAILED
     if status == CreatorStatus.COMPLETED or any(
         work.status == WorkStatus.COMPLETED for work in result.works
     ):
         return SUCCESS
+    if status == CreatorStatus.FAILED:
+        return FAILED
     return RETRY
 
 
@@ -109,6 +78,7 @@ def build_workbook(results: Sequence[CreatorResult]) -> bytes:
     workbook = Workbook()
     _register_styles(workbook)
     success = workbook.active
+    assert isinstance(success, Worksheet)
     success.title = SUCCESS
     work_headers = [label for n in range(1, MAX_WORKS + 1) for label in (f"作品{n}", None)]
     totals = ["标签合计（文字去重）", "标签合计（类型去重）", "识别标签成功的视频ID汇总"]
@@ -153,10 +123,10 @@ def build_workbook(results: Sequence[CreatorResult]) -> bytes:
                 qr_rows[sheet.title].add(row_number)
 
     _style(success, header_rows=2, widths={"A": 26, "B": 28, "C": 28, "N": 60, "O": 60, "P": 40})
-    for column in "DFHJL":
-        success.column_dimensions[column].width = 30
-    for column in "EGIKM":
-        success.column_dimensions[column].width = 40
+    for work_column in "DFHJL":
+        success.column_dimensions[work_column].width = 30
+    for work_column in "EGIKM":
+        success.column_dimensions[work_column].width = 40
     for sheet in (failed, retry):
         _style(sheet, header_rows=1, widths={"A": 26, "B": 28, "C": 28, "D": 60})
         sheet.auto_filter.ref = sheet.dimensions
@@ -182,12 +152,11 @@ def _success_cells(result: CreatorResult) -> list[str | CellRichText | None]:
     status, note = result.settlement()
     if status == CreatorStatus.COMPLETED:
         summary_tags = creator.tags if creator.status == CreatorStatus.COMPLETED else None
-        typed_tags = _summary_tags(creator.labels + (summary_tags or []))
-        display_tags = typed_tags.copy()
+        typed_tags = list(dict.fromkeys(creator.labels + (summary_tags or [])))
         inactivity_tag = creator.work_inactivity_tag(works, result.crawl_finished_at)
-        if inactivity_tag and inactivity_tag not in display_tags:
-            display_tags.append(inactivity_tag)
-        typed_text = "、".join(display_tags) or None
+        if inactivity_tag and inactivity_tag not in typed_tags:
+            typed_tags.append(inactivity_tag)
+        typed_text = "、".join(typed_tags) or None
     else:
         typed_text = note or "汇总未完成"
     ids = "\n".join(work.platform_id for work in succeeded)
@@ -199,10 +168,7 @@ def _work_tag(work: Work) -> str:
         case WorkStatus.SKIPPED:
             return "图文作者"
         case WorkStatus.COMPLETED:
-            tags = dict.fromkeys(_export_tags(work.tags or []))
-            if "人脸出镜" in tags:
-                tags.pop("仅肢体出镜", None)
-            return "、".join(tags) or "未识别出标签"
+            return "、".join(dict.fromkeys(work.tags or [])) or "未识别出标签"
         case WorkStatus.DOWNLOADING | WorkStatus.ANALYZING:
             return "处理中"
         case WorkStatus.ABANDONED:
@@ -210,49 +176,9 @@ def _work_tag(work: Work) -> str:
     return work.error or "失败"
 
 
-def _export_tags(tags: list[str]) -> list[str]:
-    exported = []
-    for raw_tag in tags:
-        tag = raw_tag.strip()
-        if not tag or tag in OMITTED_TAGS or tag.startswith(OMITTED_TAG_PREFIXES):
-            continue
-        tag = TAG_ALIASES.get(tag, tag)
-        if (
-            tag.endswith("出镜")
-            and not tag.startswith(TOPIC_MARKS)
-            and tag not in ON_CAMERA_TAGS
-            and not ON_CAMERA_COUNT.fullmatch(tag)
-        ):
-            continue
-        exported.append(tag)
-    return exported
-
-
-def _summary_tags(tags: list[str]) -> list[str]:
-    unique = dict.fromkeys(_export_tags(tags))
-    conflicting_negatives = {f"无{tag[1:]}" for tag in unique if tag.startswith("有")} - {
-        "无人出镜",
-        "无口播",
-    }
-    return sorted(
-        (tag for tag in unique if tag not in conflicting_negatives),
-        key=lambda tag: tag.startswith(TOPIC_MARKS),
-    )
-
-
-def _type_match_key(tag: str) -> str:
-    """仅在匹配标红时，允许身份标签带话题前缀。"""
-    if tag.startswith(TOPIC_MARKS):
-        value = tag[1:].lstrip()
-        if value in IDENTITY_TAGS or value.endswith(IDENTITY_TAG_SUFFIXES):
-            return value
-    return tag
-
-
 def _text_tag_cell(tags: list[str], typed_tags: list[str]) -> str | CellRichText | None:
-    ordered = _summary_tags(tags)
-    typed_keys = {_type_match_key(tag) for tag in typed_tags}
-    missing = {tag for tag in ordered if _type_match_key(tag) not in typed_keys}
+    ordered = list(dict.fromkeys(tags))
+    missing = set(ordered).difference(typed_tags)
     if not missing:
         return "、".join(ordered) or None
 
@@ -275,31 +201,39 @@ def _text_tag_cell(tags: list[str], typed_tags: list[str]) -> str | CellRichText
 
 def _register_styles(workbook: Workbook) -> None:
     """同一工作簿只注册一次样式，避免逐单元格去重。"""
-    body = dict(
-        border=BORDER,
-        font=Font(name=FONT, size=10, color="000000"),
-        alignment=Alignment(horizontal="left", vertical="top", wrap_text=True),
-    )
-    styles = (
+    font = Font(name=FONT, size=10, color="000000")
+    alignment = Alignment(horizontal="left", vertical="top", wrap_text=True)
+    workbook.add_named_style(
         NamedStyle(
             name="导出表头",
             border=BORDER,
             font=Font(name=FONT, size=10, bold=True, color="FFFFFF"),
             alignment=Alignment(horizontal="center", vertical="center", wrap_text=True),
             fill=HEADER_FILL,
-        ),
-        NamedStyle(name="导出正文", **body),
-        NamedStyle(name="导出时间", number_format="yyyy-mm-dd hh:mm:ss", **body),
-        NamedStyle(name="导出编号", number_format="@", **body),
+        )
+    )
+    for name, number_format in (
+        ("导出正文", "General"),
+        ("导出时间", "yyyy-mm-dd hh:mm:ss"),
+        ("导出编号", "@"),
+    ):
+        workbook.add_named_style(
+            NamedStyle(
+                name=name,
+                border=BORDER,
+                font=font,
+                alignment=alignment,
+                number_format=number_format,
+            )
+        )
+    workbook.add_named_style(
         NamedStyle(
             name="导出链接",
             border=BORDER,
             font=Font(name=FONT, size=10, color="0563C1", underline="single"),
-            alignment=body["alignment"],
-        ),
+            alignment=alignment,
+        )
     )
-    for style in styles:
-        workbook.add_named_style(style)
 
 
 def _style(sheet: Worksheet, header_rows: int, widths: dict[str, int]) -> None:
@@ -308,9 +242,9 @@ def _style(sheet: Worksheet, header_rows: int, widths: dict[str, int]) -> None:
     for column, width in widths.items():
         sheet.column_dimensions[column].width = width
     last = sheet.max_column
-    for row in sheet.iter_rows():
+    for row_number, row in enumerate(sheet.iter_rows(), 1):
         for cell in row:
-            if cell.row <= header_rows:
+            if row_number <= header_rows:
                 cell.style = "导出表头"
             elif cell.column == last:
                 cell.style = "导出时间"
@@ -329,8 +263,7 @@ def _is_link(column: int) -> bool:
 
 def _fit_rows(sheet: Worksheet, qr_rows: set[int]) -> None:
     """按换行和列宽估算行高；有二维码的行留出图片高度。"""
-    for row in sheet.iter_rows():
-        number = row[0].row
+    for number, row in enumerate(sheet.iter_rows(), 1):
         lines = 1
         for cell in row:
             if isinstance(cell.value, (str, CellRichText)):

@@ -3,6 +3,7 @@
 import io
 import zipfile
 from datetime import UTC, datetime
+from typing import Any
 from uuid import uuid4
 
 import pytest
@@ -30,9 +31,11 @@ def png(color: str = "red") -> bytes:
     return output.getvalue()
 
 
-def workbook_bytes(*rows: list, floating: dict[str, bytes] | None = None) -> bytes:
+def workbook_bytes(*rows: list[Any], floating: dict[str, bytes] | None = None) -> bytes:
     book = Workbook()
-    book.active.title = "说明"
+    cover = book.active
+    assert cover is not None
+    cover.title = "说明"
     sheet = book.create_sheet("名单")
     sheet.append(HEADER)
     for row in rows:
@@ -93,11 +96,11 @@ def with_cell_images(content: bytes, images: dict[str, bytes]) -> bytes:
         ("两个 词", None),
     ],
 )
-def test_handles_are_parsed_from_names_and_links(value, handle):
+def test_handles_are_parsed_from_names_and_links(value: str, handle: str | None) -> None:
     assert parse_handle(value) == handle
 
 
-def test_workbook_reads_ids_as_text_and_both_kinds_of_qr_codes():
+def test_workbook_reads_ids_as_text_and_both_kinds_of_qr_codes() -> None:
     cell_qr, floating_qr = png("red"), png("blue")
     content = with_cell_images(
         workbook_bytes(
@@ -120,9 +123,11 @@ def test_workbook_reads_ids_as_text_and_both_kinds_of_qr_codes():
     assert [r.qr and r.qr.content for r in rows] == [cell_qr, floating_qr, None]
 
 
-def test_roster_problems_are_reported():
+def test_roster_problems_are_reported() -> None:
     other = Workbook()
-    other.active.append(["其他列"])
+    sheet = other.active
+    assert sheet is not None
+    sheet.append(["其他列"])
     output = io.BytesIO()
     other.save(output)
     with pytest.raises(RosterError, match="达人名称"):
@@ -136,7 +141,7 @@ def test_roster_problems_are_reported():
     assert [row.handle for row in read_links("alice\n\n@bob\n")] == ["alice", "bob"]
 
 
-def test_export_puts_each_creator_in_one_sheet_in_roster_order():
+def test_export_puts_each_creator_in_one_sheet_in_roster_order() -> None:
     now = datetime(2026, 11, 17, 4, 0, tzinfo=UTC)
     done = creator(1, "done", CreatorStatus.COMPLETED, tags=["美妆博主"], labels=["图文作者"])
     private = creator(2, "private", CreatorStatus.FAILED, note="私密账号")
@@ -163,12 +168,13 @@ def test_export_puts_each_creator_in_one_sheet_in_roster_order():
             ],
             None,
         ),
-        CreatorResult(locked, [], b"not an image"),
+        CreatorResult(locked, [work(locked, 1, WorkStatus.COMPLETED)], b"not an image"),
     ]
     for result in results:
         result.creator.updated_at = now
 
-    book = load_workbook(io.BytesIO(build_workbook(results)))
+    data = build_workbook(results)
+    book = load_workbook(io.BytesIO(data))
 
     assert book.sheetnames == ["成功达人", "失败达人", "待重跑达人"]
     success, failed, retry = book["成功达人"], book["失败达人"], book["待重跑达人"]
@@ -185,9 +191,9 @@ def test_export_puts_each_creator_in_one_sheet_in_roster_order():
         "下载失败：链接失效",
     )
     assert first[9:13] == (None, "作品不足五条（实际 3 条）", None, "作品不足五条（实际 3 条）")
-    assert first[13:16] == ("图文作者、美妆、口红、#口红推荐", "图文作者、美妆博主", "1")
+    assert first[13:16] == ("图文作者、美妆、#口红推荐、口红", "图文作者、美妆博主", "1")
     assert first[16] == datetime(2026, 11, 17, 12, 0)  # 北京时间
-    assert rows[1][13] == "穿搭、通勤、#穿搭、#OOTD"  # 文字去重：带 # 的话题放在最后
+    assert rows[1][13] == "#穿搭、穿搭、通勤、#OOTD"
     assert rows[1][14] == "汇总未完成"
     assert [row[1:4:2] for row in failed.iter_rows(min_row=2, values_only=True)] == [
         ("private", "私密账号"),
@@ -198,11 +204,14 @@ def test_export_puts_each_creator_in_one_sheet_in_roster_order():
         ("locked", "需要登录"),
     ]
     assert retry["C3"].value == "二维码无法读取"
-    assert (len(success._images), len(retry._images)) == (1, 1)
+    with zipfile.ZipFile(io.BytesIO(data)) as archive:
+        assert len([name for name in archive.namelist() if name.startswith("xl/media/")]) == 2
+        assert b"drawing1.xml" in archive.read("xl/worksheets/_rels/sheet1.xml.rels")
+        assert b"drawing2.xml" in archive.read("xl/worksheets/_rels/sheet3.xml.rels")
     assert success["A3"].number_format == "@"
 
 
-def test_export_classifies_saved_restricted_results_by_their_works():
+def test_export_classifies_saved_restricted_results_by_their_works() -> None:
     reason = "下载失败：受限视频（服务端未返回播放地址）"
     with_photo = creator(1, "photos", CreatorStatus.RECRAWL, labels=["图文作者"])
     only_video = creator(2, "video", CreatorStatus.RECRAWL, note="视频全部失败，需要重新抓取")
@@ -232,125 +241,75 @@ def test_export_classifies_saved_restricted_results_by_their_works():
     assert "服务端未返回播放地址" in book["待重跑达人"]["D2"].value
 
 
-def test_export_sorts_topics_and_colors_only_tags_missing_from_type_summary():
+def test_export_preserves_tag_order_and_colors_exact_missing_values() -> None:
     owner = creator(
         1,
         "done",
         CreatorStatus.COMPLETED,
-        labels=["图文作者", " 视频时长1分钟"],
-        tags=["＃测评", "健身", "视频时长15秒", "  视频时长15–59秒"],
+        labels=["图文作者"],
+        tags=["＃测评", "健身"],
     )
     entry = work(
         owner,
         1,
         WorkStatus.COMPLETED,
-        tags=["#健身", "瑜伽", "健身", "＃测评", "视频时长15秒", "\t视频时长30秒", "口播"],
+        tags=["#健身", "瑜伽", "健身", "＃测评", "口播"],
     )
     data = build_workbook([CreatorResult(owner, [entry], None)])
     sheet = load_workbook(io.BytesIO(data), rich_text=True)["成功达人"]
 
-    assert sheet["O3"].value == "图文作者、健身、＃测评"
+    assert sheet["O3"].value == "图文作者、＃测评、健身"
     assert sheet["E3"].value == "#健身、瑜伽、健身、＃测评、口播"
     text = sheet["N3"].value
     assert isinstance(text, CellRichText)
-    assert str(text) == "图文作者、瑜伽、健身、口播、#健身、＃测评"
-    assert [(run.text, run.font.color.rgb) for run in text if isinstance(run, TextBlock)] == [
+    assert str(text) == "图文作者、#健身、瑜伽、健身、＃测评、口播"
+    assert colored_tags(text) == [
+        ("#健身", "FFFF0000"),
         ("瑜伽", "FFFF0000"),
         ("口播", "FFFF0000"),
-        ("#健身", "FFFF0000"),
     ]
 
 
-def test_export_cleans_historical_tags_in_works_and_both_totals():
-    hidden = [
-        "  无明显美甲 ",
-        "不确定场景",
-        "没有美甲",
-        "未见小孩",
-        "采样未见健身",
-        "无宠物",
-        "无小孩",
-        "无妆容",
-        "无滤镜",
-        "无法判断肤色",
-        "动物出镜",
-        "宠物出镜",
-        "儿童出镜",
-        "无人脸出镜",
-        "青少年出镜",
-        "真人出镜",
-        "其它",
-        "其它室内",
-        "其它室外",
-        "其它户外",
-        "其他",
-        "其他室内",
-        "其他室外",
-        "其他户外",
-    ]
-    tags = [*hidden, "女性呈现", "男性呈现", "中性呈现", "有宠物", "有小孩", "无袖上衣"]
-    other_tags = ["无人出镜", "无口播"]
-    owner = creator(1, "done", CreatorStatus.COMPLETED, tags=tags + other_tags)
+def test_export_keeps_saved_work_and_summary_tags_without_filtering() -> None:
+    first = ["人脸出镜", "仅肢体出镜", "2人出镜", "动物出镜", "#ASMR", "滤镜"]
+    second = ["3人出镜", "动物出镜", "  无明显美甲 ", "女性呈现"]
+    summary = ["人脸出镜", "仅肢体出镜", "多人出镜", "动物出镜", "#ASMR", "滤镜"]
+    owner = creator(1, "done", CreatorStatus.COMPLETED, labels=["图文作者"], tags=summary)
     works = [
-        work(owner, 1, WorkStatus.COMPLETED, tags=tags),
-        work(owner, 2, WorkStatus.COMPLETED, tags=other_tags),
-        work(owner, 3, WorkStatus.COMPLETED, tags=hidden),
-    ]
-
-    data = build_workbook([CreatorResult(owner, works, None)])
-    sheet = load_workbook(io.BytesIO(data), rich_text=True)["成功达人"]
-
-    assert sheet["E3"].value == "女性、男性、中性、有宠物、有小孩、无袖上衣"
-    assert sheet["G3"].value == "无人出镜、无口播"
-    assert sheet["I3"].value == "未识别出标签"
-    expected_totals = "女性、男性、中性、有宠物、有小孩、无袖上衣、无人出镜、无口播"
-    assert sheet["N3"].value == sheet["O3"].value == expected_totals
-    assert "没有美甲" in (works[0].tags or [])
-    assert "女性呈现" in (owner.tags or [])
-
-
-def test_export_keeps_body_and_face_tags_in_type_summary_but_not_in_the_same_work():
-    face_tags = ["肢体出镜", "人脸出镜", "仅肢体出镜", "2人出镜"]
-    body_tags = ["肢体出镜", "仅肢体出镜", "多人出镜"]
-    owner = creator(1, "done", CreatorStatus.COMPLETED, tags=face_tags + body_tags)
-    works = [
-        work(owner, 1, WorkStatus.COMPLETED, tags=face_tags),
-        work(owner, 2, WorkStatus.COMPLETED, tags=body_tags),
-    ]
-    data = build_workbook([CreatorResult(owner, works, None)])
-    sheet = load_workbook(io.BytesIO(data))["成功达人"]
-
-    assert sheet["E3"].value == "人脸出镜、2人出镜"
-    assert sheet["G3"].value == "仅肢体出镜、多人出镜"
-    assert sheet["O3"].value == "仅肢体出镜、人脸出镜、2人出镜、多人出镜"
-
-
-def test_export_totals_prefer_positive_existence_tags():
-    negative = ["无明显美甲", "没有美甲", "无美甲", "无配饰"]
-    positive = ["有美甲", "有配饰"]
-    owner = creator(1, "done", CreatorStatus.COMPLETED, tags=negative + positive)
-    works = [
-        work(owner, 1, WorkStatus.COMPLETED, tags=negative),
-        work(owner, 2, WorkStatus.COMPLETED, tags=positive),
+        work(owner, 1, WorkStatus.COMPLETED, tags=first),
+        work(owner, 2, WorkStatus.COMPLETED, tags=second),
     ]
     data = build_workbook([CreatorResult(owner, works, None)])
     sheet = load_workbook(io.BytesIO(data), rich_text=True)["成功达人"]
 
-    assert sheet["N3"].value == sheet["O3"].value == "有美甲、有配饰"
+    assert sheet["E3"].value == "、".join(first)
+    assert sheet["G3"].value == "、".join(second)
+    assert sheet["O3"].value == "图文作者、人脸出镜、仅肢体出镜、多人出镜、动物出镜、#ASMR、滤镜"
+    text = sheet["N3"].value
+    assert isinstance(text, CellRichText)
+    assert str(text) == (
+        "图文作者、人脸出镜、仅肢体出镜、2人出镜、动物出镜、#ASMR、滤镜、"
+        "3人出镜、  无明显美甲 、女性呈现"
+    )
+    assert colored_tags(text) == [
+        ("2人出镜", "FFFF0000"),
+        ("3人出镜", "FFFF0000"),
+        ("  无明显美甲 ", "FFFF0000"),
+        ("女性呈现", "FFFF0000"),
+    ]
 
 
 @pytest.mark.parametrize(
-    ("summary_tag", "work_tag", "expected_types"),
+    ("summary_tag", "work_tag"),
     [
-        ("拉丁裔", "#拉丁裔", "拉丁裔、美妆"),
-        ("#拉丁裔", "#拉丁裔", "美妆、#拉丁裔"),
-        ("＃拉丁裔", "#拉丁裔", "美妆、＃拉丁裔"),
-        ("玛雅族", "#玛雅族", "玛雅族、美妆"),
-        ("美国籍", "＃美国籍", "美国籍、美妆"),
-        ("留学生", "#留学生", "留学生、美妆"),
+        ("拉丁裔", "#拉丁裔"),
+        ("#拉丁裔", "#拉丁裔"),
+        ("＃拉丁裔", "#拉丁裔"),
     ],
 )
-def test_export_matches_identity_topics_to_type_summary(summary_tag, work_tag, expected_types):
+def test_export_compares_identity_tags_and_topics_by_exact_text(
+    summary_tag: str, work_tag: str
+) -> None:
     owner = creator(1, "done", CreatorStatus.COMPLETED, tags=[summary_tag, "美妆"])
     entry = work(
         owner,
@@ -361,19 +320,20 @@ def test_export_matches_identity_topics_to_type_summary(summary_tag, work_tag, e
     data = build_workbook([CreatorResult(owner, [entry], None)])
     sheet = load_workbook(io.BytesIO(data), rich_text=True)["成功达人"]
 
-    assert sheet["O3"].value == expected_types
+    assert sheet["O3"].value == f"{summary_tag}、美妆"
     assert sheet["E3"].value == f"{work_tag}、#热门、美妆、#好物分享、#TikTokShop"
     text = sheet["N3"].value
     assert isinstance(text, CellRichText)
-    assert str(text) == f"美妆、{work_tag}、#热门、#好物分享、#TikTokShop"
-    assert [(run.text, run.font.color.rgb) for run in text if isinstance(run, TextBlock)] == [
+    assert str(text) == f"{work_tag}、#热门、美妆、#好物分享、#TikTokShop"
+    assert colored_tags(text) == [
+        *([(work_tag, "FFFF0000")] if work_tag != summary_tag else []),
         ("#热门", "FFFF0000"),
         ("#好物分享", "FFFF0000"),
         ("#TikTokShop", "FFFF0000"),
     ]
 
 
-def test_export_type_summary_uses_only_creator_tags_and_labels():
+def test_export_type_summary_uses_only_creator_tags_and_labels() -> None:
     owner = creator(1, "done", CreatorStatus.COMPLETED, labels=["图文作者"])
     entry = work(owner, 1, WorkStatus.COMPLETED, tags=["#拉丁裔", "#热门"])
     data = build_workbook([CreatorResult(owner, [entry], None)])
@@ -384,7 +344,7 @@ def test_export_type_summary_uses_only_creator_tags_and_labels():
 
 
 @pytest.mark.parametrize("already_present", [False, True])
-def test_export_adds_inactivity_only_to_completed_type_summary(already_present):
+def test_export_adds_inactivity_only_to_completed_type_summary(already_present: bool) -> None:
     tag = "3个月内未更新"
     tags = ["穿搭", tag] if already_present else ["穿搭"]
     done = creator(1, "done", CreatorStatus.COMPLETED, labels=["图文作者"], tags=tags)
@@ -395,7 +355,7 @@ def test_export_adds_inactivity_only_to_completed_type_summary(already_present):
         CreatorResult(
             done,
             [
-                work(done, 1, WorkStatus.COMPLETED, published_at=published_at, tags=["穿搭"]),
+                work(done, 1, WorkStatus.COMPLETED, published_at=published_at, tags=["穿搭", tag]),
                 work(done, 2, WorkStatus.SKIPPED, kind=WorkKind.PHOTO),
             ],
             None,
@@ -412,13 +372,23 @@ def test_export_adds_inactivity_only_to_completed_type_summary(already_present):
     sheet = load_workbook(io.BytesIO(build_workbook(results)), rich_text=True)["成功达人"]
 
     assert isinstance(sheet["N3"].value, str)
-    assert sheet["N3"].value == "图文作者、穿搭"
+    assert sheet["N3"].value == f"图文作者、穿搭、{tag}"
     assert sheet["O3"].value == f"图文作者、穿搭、{tag}"
     assert sheet["O4"].value == "汇总未完成"
     assert tag not in str(sheet["N4"].value)
 
 
-def creator(position: int, name: str, status: CreatorStatus, **fields) -> Creator:
+def colored_tags(text: CellRichText) -> list[tuple[str, str]]:
+    result = []
+    for run in text:
+        if isinstance(run, TextBlock):
+            color = run.font.color
+            assert color is not None and isinstance(color.rgb, str)
+            result.append((run.text, color.rgb))
+    return result
+
+
+def creator(position: int, name: str, status: CreatorStatus, **fields: Any) -> Creator:
     value = Creator(uuid4(), position, position + 1, name, name, f"700000000000000000{position}")
     value.status = status
     for key, item in fields.items():
@@ -426,7 +396,7 @@ def creator(position: int, name: str, status: CreatorStatus, **fields) -> Creato
     return value
 
 
-def work(owner: Creator, position: int, status: WorkStatus, **fields) -> Work:
+def work(owner: Creator, position: int, status: WorkStatus, **fields: Any) -> Work:
     value = Work(
         owner.batch_id,
         owner.id,

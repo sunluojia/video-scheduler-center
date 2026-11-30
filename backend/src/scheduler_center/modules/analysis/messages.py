@@ -1,7 +1,7 @@
 """与分析服务约定的任务和事件，见分析服务设计文档第 3 节。"""
 
 from datetime import datetime
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, TypeAdapter
@@ -22,7 +22,7 @@ class MaterialRef(BaseModel):
 
 class JobMessage(BaseModel):
     job_id: UUID
-    run: int
+    run: int = Field(ge=1)
     batch_id: UUID
     creator_id: UUID
     ai_batch_mode: bool | None = None
@@ -38,12 +38,12 @@ class AnalyzeVideo(JobMessage):
 
 class SourceVideo(BaseModel):
     job_id: UUID
-    run: int
-    recognition: dict
+    run: int = Field(ge=1)
+    tags: list[str]
 
 
 class SummarizeCreator(JobMessage):
-    videos: list[SourceVideo]
+    videos: list[SourceVideo] = Field(min_length=1)
 
 
 class AnalysisEventBase(BaseModel):
@@ -61,7 +61,7 @@ class JobEvent(AnalysisEventBase):
     type: Literal["job"]
     kind: JobKind
     status: JobStatus
-    result: dict | None = None
+    result: dict[str, Any] | None = None
     error: str | None = None
     reused_from: str | None = None
     artifacts_until: datetime | None = None
@@ -75,7 +75,7 @@ class StageEvent(AnalysisEventBase):
     status: StageStatus
     model: str | None = None
     prompt_version: int | None = None
-    result: dict | None = None
+    result: dict[str, Any] | None = None
     error: str | None = None
     retry_at: datetime | None = None
 

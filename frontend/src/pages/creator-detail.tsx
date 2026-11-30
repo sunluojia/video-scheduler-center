@@ -72,7 +72,10 @@ export function CreatorDetailPage() {
                     <RefreshCw /> 重新爬取
                   </Button>
                 )}
-                {summary && ["summarizing", "completed"].includes(creator.status) && (
+                {summary &&
+                  (["summarizing", "completed"].includes(creator.status) ||
+                    (creator.status === "failed" &&
+                      ["failed", "needs_review"].includes(summary.status))) && (
                   <Button
                     variant="outline"
                     onClick={() => resummarize.mutate(path)}

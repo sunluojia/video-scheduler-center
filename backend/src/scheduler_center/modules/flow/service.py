@@ -246,7 +246,9 @@ class Flow:
                 await self._settle(creator, now)
         await self._live.changed(creator.batch_id, creator.id)
 
-    async def _crawled(self, task: CrawlerTask, creator: Creator, event: Crawled, now: datetime):
+    async def _crawled(
+        self, task: CrawlerTask, creator: Creator, event: Crawled, now: datetime
+    ) -> None:
         failed = event.conclusion == CrawlConclusion.FAILED
         task.conclusion = event.conclusion
         task.finish(CrawlerTaskStatus.FAILED if failed else CrawlerTaskStatus.SUCCEEDED, now)
@@ -377,7 +379,9 @@ class Flow:
                 raise Conflict("下载任务认领已失效或不属于此执行器会话")
             return False, attempt
         work = await self._works.require(Work, task.work_id)
-        material = work.material_id and await self._materials.get(Material, work.material_id)
+        material = (
+            await self._materials.get(Material, work.material_id) if work.material_id else None
+        )
         if not material or material.sha256 != sha256:
             raise Conflict("这一轮已经上传过其他内容")
         if attempt_ref is not None:
@@ -411,7 +415,7 @@ class Flow:
                 return
         if event.run != job.run or job.status in JOB_ENDED:
             return
-        executor_id = event.executor_id or (attempt and attempt.executor_id)
+        executor_id = event.executor_id or (attempt.executor_id if attempt else None)
         now = utcnow()
         match event:
             case StageEvent():
@@ -501,8 +505,11 @@ class Flow:
             status = WORK_STATUS.get(job.status)
             if status is not None and work.status != WorkStatus.DOWNLOADING:
                 work.settle(status, now, _job_error(job))
-                completed = job.status == JobStatus.COMPLETED
-                work.tags = job.result["recognition"]["tags"] if completed else None
+                if job.status == JobStatus.COMPLETED:
+                    assert job.result is not None
+                    work.tags = job.result["recognition"]["tags"]
+                else:
+                    work.tags = None
             if work.status in (WorkStatus.COMPLETED, WorkStatus.ABANDONED):
                 await self._discard_material(work, now)
         await self._settle(creator, now)
@@ -539,9 +546,12 @@ class Flow:
     async def resummarize(self, creator_id: UUID) -> Creator:
         _, creator = await self._lock_creator(creator_id)
         summary = await self._jobs.summary(creator.id)
-        if summary is None or creator.status not in (
-            CreatorStatus.SUMMARIZING,
-            CreatorStatus.COMPLETED,
+        if summary is None or not (
+            creator.status in (CreatorStatus.SUMMARIZING, CreatorStatus.COMPLETED)
+            or (
+                creator.status == CreatorStatus.FAILED
+                and summary.status in (JobStatus.FAILED, JobStatus.NEEDS_REVIEW)
+            )
         ):
             raise Conflict("达人的视频还没有可以汇总的结果")
         await self._settle(creator, utcnow(), resummarize=True)
@@ -560,7 +570,9 @@ class Flow:
     async def reanalyze(self, work_id: UUID) -> Work:
         """原视频还在就直接重新分析，已清理的先重新下载。"""
         creator, work = await self._lock_work(work_id)
-        material = work.material_id and await self._materials.get(Material, work.material_id)
+        material = (
+            await self._materials.get(Material, work.material_id) if work.material_id else None
+        )
         if not material or material.discarded_at is not None:
             return await self.redownload(work_id)
         now = utcnow()
@@ -625,6 +637,7 @@ class Flow:
             self._tasks.add(task)
         else:
             task = await self._attempts.rollover(task, now)
+        assert batch.started_at is not None
         message = CrawlCreator(
             task_id=task.id,
             run=task.run,
@@ -653,7 +666,9 @@ class Flow:
         await self._publish(task, DOWNLOAD_VIDEO, message)
         work.settle(WorkStatus.DOWNLOADING, now)
 
-    async def _analyze(self, creator: Creator, work: Work, material: Material, now: datetime):
+    async def _analyze(
+        self, creator: Creator, work: Work, material: Material, now: datetime
+    ) -> None:
         if work.material_id != material.id:
             await self._discard_material(work, now)
             work.material_id = material.id
@@ -679,7 +694,7 @@ class Flow:
         work.tags = None
         work.settle(WorkStatus.ANALYZING, now)
 
-    async def _settle(self, creator: Creator, now: datetime, *, resummarize: bool = False):
+    async def _settle(self, creator: Creator, now: datetime, *, resummarize: bool = False) -> None:
         """视频均有结果后推进达人。汇总用到的视频结果变化时，重新汇总。"""
         works = await self._works.of_creator(creator.id)
         videos = [work for work in works if work.kind == WorkKind.VIDEO]
@@ -726,7 +741,7 @@ class Flow:
                 SourceVideo(
                     job_id=jobs[work.id].id,
                     run=jobs[work.id].run,
-                    recognition=jobs[work.id].result["recognition"],
+                    tags=work.tags or [],
                 )
                 for work in completed
             ],
@@ -758,17 +773,17 @@ class Flow:
         await self._outbox.put(route, target.message)
 
     async def _discard_material(self, work: Work, now: datetime) -> None:
-        material = work.material_id and await self._materials.get(Material, work.material_id)
-        if material:
+        if work.material_id and (material := await self._materials.get(Material, work.material_id)):
             material.discard(now)
 
 
 def _follow_summary(creator: Creator, summary: AnalysisJob, now: datetime) -> None:
     match summary.status:
         case JobStatus.COMPLETED if creator.status != CreatorStatus.COMPLETED:
+            assert summary.result is not None
             creator.complete(summary.result["tags"], now)
         case JobStatus.FAILED | JobStatus.NEEDS_REVIEW:
-            creator.settle(CreatorStatus.SUMMARIZING, now, f"汇总失败：{summary.error}")
+            creator.settle(CreatorStatus.FAILED, now, f"汇总失败：{summary.error}")
         case JobStatus.SUBMITTED | JobStatus.ACCEPTED | JobStatus.PROCESSING:
             if creator.status != CreatorStatus.SUMMARIZING:
                 creator.settle(CreatorStatus.SUMMARIZING, now)
@@ -784,4 +799,5 @@ def _job_error(job: AnalysisJob) -> str | None:
 
 
 def _creator_ref(creator: Creator) -> CreatorRef:
+    assert creator.handle is not None
     return CreatorRef(handle=creator.handle, oecuid=creator.oecuid)
