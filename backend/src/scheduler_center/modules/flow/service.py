@@ -17,6 +17,7 @@ from scheduler_center.core.messaging.outbox import Outbox, Route
 from scheduler_center.modules.analysis.attempts import JOB_IN_PROGRESS, JOB_STAGE, AnalysisAttempts
 from scheduler_center.modules.analysis.messages import (
     ANALYZE_VIDEO,
+    MATERIAL_MISSING,
     SUMMARIZE_CREATOR,
     AnalysisEvent,
     AnalyzeVideo,
@@ -104,6 +105,8 @@ UNREACHABLE = {
 }
 REDO = (WorkStatus.COMPLETED, WorkStatus.FAILED, WorkStatus.NEEDS_REVIEW, WorkStatus.ABANDONED)
 """可以重新下载或重新分析的视频：已经得出结果，或等待人工处理。"""
+AUTO_REDOWNLOADS = 2
+"""分析服务取不到原视频时，连续自动重新下载的次数上限；再取不到按失败显示，可手动重新下载。"""
 
 
 class Flow:
@@ -444,7 +447,8 @@ class Flow:
                         job.result_executor_id = (
                             None if event.status in JOB_IN_PROGRESS else executor_id
                         )
-                    await self._job_changed(creator, job, now)
+                    if not await self._redownload_missing(creator, job, event, now):
+                        await self._job_changed(creator, job, now)
         await self._live.changed(creator.batch_id, creator.id)
 
     async def _current_analysis_result(
@@ -508,6 +512,7 @@ class Flow:
                 if job.status == JobStatus.COMPLETED:
                     assert job.result is not None
                     work.tags = job.result["recognition"]["tags"]
+                    work.auto_redownloads = 0
                 else:
                     work.tags = None
             if work.status in (WorkStatus.COMPLETED, WorkStatus.ABANDONED):
@@ -560,12 +565,28 @@ class Flow:
 
     async def redownload(self, work_id: UUID) -> Work:
         creator, work = await self._lock_work(work_id)
-        now = utcnow()
+        await self._redownload(creator, work, utcnow())
+        await self._live.changed(creator.batch_id, creator.id)
+        return work
+
+    async def _redownload(self, creator: Creator, work: Work, now: datetime) -> None:
         await self._discard_material(work, now)
         await self._download(creator, work, await self._tasks.download_task(work.id), now)
         await self._settle(creator, now)
-        await self._live.changed(creator.batch_id, creator.id)
-        return work
+
+    async def _redownload_missing(
+        self, creator: Creator, job: AnalysisJob, event: JobEvent, now: datetime
+    ) -> bool:
+        """分析服务取不到原视频（与爬取程序同机时用完即删或过期清理）：自动重新下载。"""
+        if event.error_code != MATERIAL_MISSING or job.work_id is None:
+            return False
+        work = await self._works.require(Work, job.work_id)
+        if work.auto_redownloads >= AUTO_REDOWNLOADS:
+            return False
+        work.auto_redownloads += 1
+        log.info("视频 %s 的原视频已不在，自动重新下载", work.platform_id)
+        await self._redownload(creator, work, now)
+        return True
 
     async def reanalyze(self, work_id: UUID) -> Work:
         """原视频还在就直接重新分析，已清理的先重新下载。"""

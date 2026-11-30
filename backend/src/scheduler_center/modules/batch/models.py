@@ -241,6 +241,8 @@ class Work:
     tags: list[str] | None = None
     """识别标签。"""
     material_id: UUID | None = None
+    auto_redownloads: int = 0
+    """分析服务取不到原视频后自动重新下载的次数，分析完成后清零。"""
     updated_at: datetime = field(default_factory=utcnow)
 
     def __post_init__(self) -> None:

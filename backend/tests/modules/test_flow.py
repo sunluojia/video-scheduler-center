@@ -542,6 +542,35 @@ async def test_late_event_does_not_undo_a_failed_redownload(
     assert creator.status == CreatorStatus.RECRAWL
 
 
+async def test_missing_video_is_downloaded_again_at_most_twice_in_a_row(
+    database: Database, service: AsyncClient
+) -> None:
+    job_id = await _analyzing(database, service)
+    [download] = await messages(database, "download_video")
+    task_id = UUID(download["task_id"])
+    missing = {"error": "原视频已不在，需要重新下载", "error_code": "material_missing"}
+
+    for run in (1, 2, 3):
+        await analysis_says(database, job_event(job_id, "failed", run=run, seconds=run, **missing))
+        if run < 3:
+            task = await load(database, CrawlerTask, task_id)
+            assert task.run == run + 1  # 同一个下载任务开始新一轮
+            assert (await upload(service, str(task_id), task.run, f"again-{run}")).is_success
+
+    job = await load(database, AnalysisJob, UUID(job_id))
+    assert job.work_id is not None
+    work = await load(database, Work, job.work_id)
+    assert (work.status, work.auto_redownloads) == (WorkStatus.FAILED, 2)
+    assert (await load(database, CrawlerTask, task_id)).run == 3
+
+    async with database.transaction() as session:
+        await Flow(session).redownload(work.id)
+    await upload(service, str(task_id), 4, "again-3")
+    completed = job_event(job_id, "completed", run=4, seconds=9, result=recognized("a"))
+    await analysis_says(database, completed)
+    assert (await load(database, Work, work.id)).auto_redownloads == 0
+
+
 async def test_reanalysis_runs_again_without_reuse(
     database: Database, service: AsyncClient
 ) -> None:

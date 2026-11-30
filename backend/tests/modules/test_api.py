@@ -620,6 +620,28 @@ async def test_upload_checks_content_and_round(service, database):
     assert (response.status_code, response.content) == (206, data[1:4])
 
 
+async def test_video_ready_registers_the_video_without_its_file(service, database):
+    """与分析服务同机的爬取程序只报大小和 SHA-256；分析服务从共用目录取，这里不存文件。"""
+    batch = await new_batch(database, "alice")
+    [alice] = await creators(database, batch)
+    await crawl(database, alice, video(1))
+    [download] = await messages(database, "download_video")
+    path = f"/api/download-tasks/{download['task_id']}/runs/1/video-ready"
+    data, headers = content("video")
+    body = {"size": len(data), "sha256": headers["X-Content-SHA256"]}
+
+    assert (await service.post(path, json=body)).status_code == 204
+    assert (await service.post(path, json=body)).status_code == 204  # 相同内容重复报告
+    assert (await service.post(path, json=body | {"sha256": "0" * 64})).status_code == 409
+    wrong_run = path.replace("/runs/1/", "/runs/2/")
+    assert (await service.post(wrong_run, json=body)).status_code == 409
+
+    [analysis] = await messages(database, "analyze_video")
+    assert analysis["material"]["size"] == len(data)
+    assert analysis["material"]["sha256"] == body["sha256"]
+    assert (await service.get(f"/api/materials/{analysis['material']['id']}")).status_code == 404
+
+
 async def test_discarded_material_cannot_be_downloaded(service, database):
     batch = await new_batch(database, "alice")
     [alice] = await creators(database, batch)

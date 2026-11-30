@@ -57,6 +57,10 @@ class AnalysisEventBase(BaseModel):
     retry_generation: int | None = Field(default=None, ge=0)
 
 
+MATERIAL_MISSING = "material_missing"
+"""失败原因代码：分析服务取不到原视频（与爬取程序同机时用完即删或过期清理），需要重新下载。"""
+
+
 class JobEvent(AnalysisEventBase):
     type: Literal["job"]
     kind: JobKind
@@ -65,6 +69,7 @@ class JobEvent(AnalysisEventBase):
     error: str | None = None
     reused_from: str | None = None
     artifacts_until: datetime | None = None
+    error_code: str | None = None
 
 
 class StageEvent(AnalysisEventBase):

@@ -87,6 +87,7 @@ works = Table(
     Column("error", Text),
     Column("tags", JSONB),
     Column("material_id", Uuid),
+    Column("auto_redownloads", Integer, nullable=False, server_default="0"),
     Column("updated_at", timestamp(), nullable=False),
     UniqueConstraint("creator_id", "position"),
 )

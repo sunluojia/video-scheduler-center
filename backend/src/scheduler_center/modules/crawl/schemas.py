@@ -45,6 +45,13 @@ class ClaimReply(BaseModel):
     crawl_wait: CrawlWait | None = Field(default=None, exclude_if=lambda wait: wait is None)
 
 
+class VideoReady(BaseModel):
+    """视频已放进与分析服务共用的素材目录，文件名是 SHA-256。"""
+
+    size: int = Field(gt=0)
+    sha256: str = Field(pattern="^[0-9a-f]{64}$")
+
+
 class DeferRequest(ExecutorSession):
     retry_after: int = Field(ge=0, le=2_147_483_647)
     reason: str
