@@ -1,0 +1,194 @@
+# 视频平台的容器部署。先把 .env.center.example（中枢机器、单机全套）或 .env.worker.example
+# （只跑节点的机器）复制成同目录下的 .env 再修改，然后在仓库根目录按这台机器的分工启动：
+# all 启动中枢及采集、下载节点，hub 启动中枢及下载节点，center 只启动中枢。
+# worker-edge 同时启动采集和下载，也可用 worker-crawl、worker-download 按角色部署。
+# 例如 docker compose -f deploy/compose.yaml --profile all --profile web up -d --build
+# web 由 Nginx 托管页面并把 /api 转发给中枢。分开部署时用 WEB_API_UPSTREAM 指向中枢。
+
+name: video-platform
+
+x-worker: &worker
+  restart: unless-stopped
+  init: true
+  stop_grace_period: 30s # 停止时节点先交还手上的任务再退出
+  extra_hosts:
+    - host.docker.internal:host-gateway # 方便容器内的节点连接宿主机 VPN 客户端开的本机代理端口
+  env_file:
+    - path: .env
+      required: false
+
+services:
+  postgres:
+    image: postgres:17
+    profiles: [center, hub, all]
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: video
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-video}
+      POSTGRES_DB: vp
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U video -d vp]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rustfs:
+    image: rustfs/rustfs:1.0.6
+    profiles: [center, hub, all]
+    restart: unless-stopped
+    environment:
+      RUSTFS_ACCESS_KEY: ${VP_CENTER_S3_ACCESS_KEY:-rustfsadmin}
+      RUSTFS_SECRET_KEY: ${VP_CENTER_S3_SECRET_KEY:-rustfsadmin}
+      RUSTFS_VOLUMES: /data
+      RUSTFS_ADDRESS: :9000
+    ports:
+      - ${S3_PORT:-9000}:9000 # 其他机器的节点经这个端口上传下载
+    volumes:
+      - rustfs:/data
+
+  # 建好存放媒体的桶：200 是新建，409 是已经有了；RustFS 刚启动时多试几次。
+  bucket-init:
+    image: curlimages/curl:8.23.0
+    profiles: [center, hub, all]
+    depends_on: [rustfs]
+    environment:
+      KEYS: ${VP_CENTER_S3_ACCESS_KEY:-rustfsadmin}:${VP_CENTER_S3_SECRET_KEY:-rustfsadmin}
+      BUCKET_URL: http://rustfs:9000/${VP_CENTER_S3_BUCKET:-vp-media}
+    entrypoint:
+      - sh
+      - -c
+      - |
+        for _ in $$(seq 30); do
+          code=$$(curl -s -o /dev/null -w '%{http_code}' -X PUT --aws-sigv4 aws:amz:us-east-1:s3 -u "$$KEYS" "$$BUCKET_URL")
+          case $$code in 200|409) exit 0 ;; esac
+          sleep 2
+        done
+        echo "建桶失败，RustFS 最后返回 $$code" >&2
+        exit 1
+
+  center:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: center
+    image: video-platform/center
+    profiles: [center, hub, all]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      bucket-init:
+        condition: service_completed_successfully
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      VP_CENTER_DATABASE_URL: postgresql+asyncpg://video:${POSTGRES_PASSWORD:-video}@postgres:5432/vp
+      VP_CENTER_S3_ACCESS_KEY: ${VP_CENTER_S3_ACCESS_KEY:-rustfsadmin}
+      VP_CENTER_S3_SECRET_KEY: ${VP_CENTER_S3_SECRET_KEY:-rustfsadmin}
+    command: [sh, -c, vp-center migrate && exec vp-center serve]
+    ports:
+      - ${CENTER_PORT:-8000}:8000
+
+  # 页面（可选）：Nginx 托管构建好的页面，/api 转发给中枢；每次请求现查中枢地址，不依赖中枢先启动。
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: web
+    image: video-platform/web
+    profiles: [web]
+    restart: unless-stopped
+    environment:
+      UPSTREAM_API: ${WEB_API_UPSTREAM:-http://center:8000}
+    ports:
+      - ${WEB_PORT:-8080}:80
+
+  # 单机全套：一个节点开全部角色，经容器网络连中枢和 RustFS。
+  worker:
+    <<: *worker
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: worker
+      args:
+        WITH_CRAWL: "true"
+    image: video-platform/worker:full
+    profiles: [all]
+    depends_on: [center]
+    environment:
+      VP_CENTER_URL: http://center:8000
+      VP_TOKEN: ${VP_CENTER_TOKEN:-}
+      VP_NODE_ID: ${VP_NODE_ID:-main}
+      VP_ROLES: crawl,download
+    volumes:
+      - worker:/app/data
+
+  # 中枢和下载节点同机，采集节点另行部署。
+  worker-hub:
+    <<: *worker
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: worker
+    image: video-platform/worker:lean
+    profiles: [hub]
+    depends_on: [center]
+    environment:
+      VP_CENTER_URL: http://center:8000
+      VP_TOKEN: ${VP_CENTER_TOKEN:-}
+      VP_NODE_ID: ${VP_NODE_ID:-hub}
+      VP_ROLES: download
+
+  worker-edge:
+    <<: *worker
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: worker
+      args:
+        WITH_CRAWL: "true"
+    image: video-platform/worker:full
+    profiles: [worker-edge]
+    environment:
+      VP_NODE_ID: ${VP_NODE_ID:-edge}
+      VP_ROLES: crawl,download
+    volumes:
+      - crawl:/app/data # 身份池和浏览器资料，里面有 Cookie
+
+  # 按单角色拆开的节点，跑在中枢以外的机器上；节点名是 VP_NODE_ID 加角色。
+  worker-crawl:
+    <<: *worker
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: worker
+      args:
+        WITH_CRAWL: "true"
+    image: video-platform/worker:crawl
+    profiles: [worker-crawl]
+    environment:
+      VP_NODE_ID: ${VP_NODE_ID:-node}-crawl
+      VP_ROLES: crawl
+    volumes:
+      - crawl:/app/data # 身份池和浏览器资料，里面有 Cookie
+
+  worker-download:
+    <<: *worker
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+      target: worker
+    image: video-platform/worker:lean
+    profiles: [worker-download]
+    environment:
+      VP_NODE_ID: ${VP_NODE_ID:-node}-download
+      VP_ROLES: download
+
+volumes:
+  postgres:
+  rustfs:
+  worker:
+  crawl:

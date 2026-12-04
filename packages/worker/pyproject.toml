@@ -1,0 +1,27 @@
+[project]
+name = "vp-worker"
+version = "0.1.0"
+description = "视频平台节点：向中枢拉任务来做，不开任何端口"
+requires-python = ">=3.14"
+dependencies = [
+    "cachetools>=8.0",
+    "httpx[socks]>=0.29",
+    "pydantic-settings>=2.16",
+    "structlog>=26.1",
+    "tenacity>=9.2",
+    "vp-contract",
+]
+
+[project.optional-dependencies]
+crawl = ["curl-cffi>=0.17.0", "patchright>=1.64.4"]
+
+[project.scripts]
+vp-worker = "vp_worker.main:main"
+video-probe = "vp_worker.crawl.probe:main"
+
+[tool.uv.sources]
+vp-contract = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.12.7,<0.13"]
+build-backend = "uv_build"

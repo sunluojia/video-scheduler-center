@@ -1,0 +1,106 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+@import "@fontsource-variable/jetbrains-mono";
+
+/*
+ * 运维控制台风格：浅冷灰工作区、白色卡片、浅色侧栏，只用一种蓝色做主操作和选中态；
+ * 琥珀色只表示需要注意。状态颜色统一放在 --status-*，页面上所有状态标记共用。
+ */
+
+:root {
+  --radius: 0.5rem;
+  --background: oklch(0.984 0.003 250);
+  --foreground: oklch(0.22 0.014 260);
+  --card: oklch(1 0 0);
+  --popover: oklch(1 0 0);
+  --primary: oklch(0.55 0.19 258);
+  --primary-foreground: oklch(0.99 0 0);
+  --secondary: oklch(0.96 0.004 250);
+  --muted: oklch(0.955 0.005 250);
+  --muted-foreground: oklch(0.52 0.014 260);
+  --accent: oklch(0.965 0.006 250);
+  --destructive: oklch(0.56 0.2 27);
+  --border: oklch(0.915 0.006 250);
+  --input: oklch(0.875 0.008 250);
+  --ring: oklch(0.55 0.19 258);
+  /* 表头底色：卡片上叠一层 60% 的 muted，不透明，吸顶时不透出下面的行 */
+  --table-head: color-mix(in oklch, var(--muted) 60%, var(--card));
+
+  --status-idle: oklch(0.64 0.012 260);
+  --status-active: oklch(0.55 0.19 258);
+  --status-done: oklch(0.58 0.14 155);
+  --status-attention: oklch(0.74 0.16 70);
+  /* 琥珀色上的文字要深一些才看得清 */
+  --status-attention-fg: oklch(0.52 0.13 60);
+  --status-failed: oklch(0.56 0.2 27);
+
+  /* 图表数据色 */
+  --series-1: #2a78d6;
+}
+
+@theme inline {
+  --font-sans:
+    system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei",
+    sans-serif;
+  --font-mono: "JetBrains Mono Variable", ui-monospace, "Cascadia Mono", monospace;
+  --radius-sm: calc(var(--radius) - 2px);
+  --radius-md: var(--radius);
+  --radius-lg: calc(var(--radius) + 2px);
+  --radius-xl: calc(var(--radius) + 6px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-popover: var(--popover);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-table-head: var(--table-head);
+  --color-status-idle: var(--status-idle);
+  --color-status-active: var(--status-active);
+  --color-status-done: var(--status-done);
+  --color-status-attention: var(--status-attention);
+  --color-status-attention-fg: var(--status-attention-fg);
+  --color-status-failed: var(--status-failed);
+  --color-series-1: var(--series-1);
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+  }
+  /* 表头默认靠左，数字列在单元格上写 text-right 覆盖 */
+  th {
+    text-align: left;
+  }
+}
+
+/* 原生下拉框去掉系统箭头，统一画一个细箭头 */
+@utility select-chevron {
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%23778193' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.625rem center;
+  background-size: 1rem;
+}
+
+/* 页面入场：只用在页面最外层 */
+@utility rise {
+  animation: rise 0.3s cubic-bezier(0.2, 0.7, 0.2, 1) both;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+}

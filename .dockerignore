@@ -1,0 +1,11 @@
+.git
+.idea
+.vscode
+.venv
+**/__pycache__
+.ruff_cache
+**/.env
+data
+profiles
+frontend/node_modules
+frontend/dist

@@ -1,0 +1,46 @@
+# 页面镜像（web）的 Nginx 配置：静态文件直接给，/api 转发给中枢。
+# 容器启动时把 ${...} 换成环境变量：UPSTREAM_API 是中枢地址（不带末尾斜杠和路径），
+# NGINX_LOCAL_RESOLVERS 是容器自己的 DNS 服务器。中枢的 IP 每次请求现查，中枢容器重建后不用重启 Nginx。
+server {
+    listen 80;
+    server_name _;
+    root /usr/share/nginx/html;
+
+    # 导入名单要上传 Excel
+    client_max_body_size 50m;
+    gzip on;
+    gzip_types text/css application/javascript application/json image/svg+xml;
+
+    resolver ${NGINX_LOCAL_RESOLVERS} valid=10s;
+    set $center ${UPSTREAM_API};
+    proxy_ssl_server_name on;
+
+    # 页面里的路由都回 index.html
+    location / {
+        try_files $uri $uri/ /index.html;
+    }
+
+    # 每次都向服务器确认，发版后打开就是新页面
+    location = /index.html {
+        add_header Cache-Control "no-cache";
+    }
+
+    # 构建产物的文件名带内容哈希，内容变了名字就变，可以一直缓存
+    location /assets/ {
+        add_header Cache-Control "public, max-age=31536000, immutable";
+        try_files $uri =404;
+    }
+
+    location /api/ {
+        proxy_pass $center;
+    }
+
+    # 实时更新（SSE）：长连接，收到一条转一条，不攒缓冲
+    location = /api/events/stream {
+        proxy_pass $center;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+    }
+}

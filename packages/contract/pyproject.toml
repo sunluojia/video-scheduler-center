@@ -1,0 +1,10 @@
+[project]
+name = "vp-contract"
+version = "0.1.0"
+description = "中枢和节点之间的协议模型与枚举，不含任何 I/O"
+requires-python = ">=3.14"
+dependencies = ["pydantic>=2.14"]
+
+[build-system]
+requires = ["uv_build>=0.12.7,<0.13"]
+build-backend = "uv_build"
